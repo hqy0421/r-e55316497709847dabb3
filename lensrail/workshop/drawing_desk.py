@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
-from lensrail.project import import_frames, load_project, save_project, Stroke
+from lensrail.project import import_frames, load_project, save_project, FocusRegion, Stroke
 from lensrail.registration import intersect
 from lensrail.render import COLORS, export_png, render_project, render_strokes
 from lensrail.samples import make_sample
@@ -22,7 +22,8 @@ from .quality_desk import QualityDesk
 from .training_desk import TrainingDesk
 
 VIEWS = ("Composite", "Focus map", "Aligned frame", "Reference")
-MODES = ("Inspect", "Align", "Crop", "Override", "Erase")
+MODES = ("Inspect", "Align", "Crop", "Override", "Erase", "Region")
+REGION_INK = "#78c0ca"
 BG = "#192229"
 PANEL = "#22303a"
 INK = "#eef2eb"
@@ -42,6 +43,7 @@ class Desk:
         self.drag_item = None
         self.viewport = None
         self.photo = None
+        self.region_vars = ()
         self.view = tk.StringVar(value=VIEWS[0])
         self.mode = tk.StringVar(value=MODES[0])
         self.status = tk.StringVar(value="Load a frame stack or create the geometric sample.")
@@ -111,10 +113,16 @@ class Desk:
                                  borderwidth=0, highlightthickness=0, exportselection=False)
         self.layers.pack(fill="both", expand=True)
         self.layers.bind("<<ListboxSelect>>", lambda event: self._paint())
+        ttk.Label(sidebar, text="Layers offered inside a focus region",
+                  style="Muted.TLabel").pack(anchor="w", pady=(10, 2))
+        self.region_frame = ttk.Frame(sidebar)
+        self.region_frame.pack(fill="x")
         ttk.Label(sidebar, textvariable=self.metadata, style="Muted.TLabel",
                   wraplength=235, justify="left").pack(anchor="w", pady=(11, 10))
         ttk.Button(sidebar, text="Undo last override or erase",
                    command=self.undo_override).pack(fill="x", pady=2)
+        ttk.Button(sidebar, text="Undo last focus region",
+                   command=self.undo_region).pack(fill="x", pady=2)
         ttk.Button(sidebar, text="Use full shared coverage",
                    command=self.reset_crop).pack(fill="x", pady=2)
         ttk.Button(sidebar, text="Clear alignment",
@@ -290,12 +298,32 @@ class Desk:
             self.layers.itemconfigure(index, fg="#%02x%02x%02x" % COLORS[index])
         self.layers.selection_set(layer)
         self.layers.see(layer)
+        self._build_region_checks()
         width, height = result.composite.size
         self.metadata.set(f"Output {width} × {height} px\n"
                           f"Shared coverage {result.coverage}\n"
-                          f"Edit marks {len(project.strokes)}")
+                          f"Edit marks {len(project.strokes)} • "
+                          f"Focus regions {len(project.regions)}")
         self._title()
         self._paint()
+
+    def _build_region_checks(self):
+        previous = [variable.get() for variable in self.region_vars]
+        for child in self.region_frame.winfo_children():
+            child.destroy()
+        self.region_vars = tuple(
+            tk.BooleanVar(value=(previous[index] if index < len(previous) else True))
+            for index, _ in enumerate(self.project.layers)
+        )
+        for index, (layer, variable) in enumerate(zip(self.project.layers, self.region_vars)):
+            ttk.Checkbutton(self.region_frame, variable=variable,
+                            text=layer.label).grid(row=index, column=0, sticky="w")
+
+    def _region_layer_ids(self):
+        return tuple(
+            layer.id for layer, variable in zip(self.project.layers, self.region_vars)
+            if variable.get()
+        )
 
     def _change(self, project, *, strokes_only=False, reuse_placement=False):
         try:
@@ -321,6 +349,8 @@ class Desk:
             "Crop": "Drag an output rectangle within the current view.",
             "Override": "Choose a focus layer, then drag over the area to copy its aligned pixels.",
             "Erase": "Drag to return a region to automatic selection.",
+            "Region": ("Tick the layers offered inside the oval, then drag an ellipse. "
+                       "Later ellipses win where they overlap."),
             "Inspect": "Click to inspect final and automatic sources at a pixel.",
         }[mode])
 
@@ -329,6 +359,12 @@ class Desk:
             project = replace(self.project, strokes=self.project.strokes[:-1])
             if self._change(project, strokes_only=True):
                 self.status.set("Undid the last override or erase.")
+
+    def undo_region(self):
+        if self.project and self.project.regions:
+            project = replace(self.project, regions=self.project.regions[:-1])
+            if self._change(project, strokes_only=True):
+                self.status.set("Undid the last focus region.")
 
     def reset_crop(self):
         if self.project and self.project.crop is not None:
@@ -375,6 +411,20 @@ class Desk:
             self._outline(self.result.area, "#78c0ca")
             if self.project.anchor is not None:
                 self._outline(self.project.anchor, ACCENT)
+        else:
+            for index, region in enumerate(self.project.regions, start=1):
+                self._oval_outline(region.box, REGION_INK, str(index))
+
+    def _oval_outline(self, box, color, label=None):
+        x, y, w, h, area = self.viewport
+        coords = []
+        for a, b in ((box[0], box[1]), (box[2], box[3])):
+            coords.extend((x + (a - area[0]) * w / (area[2] - area[0]),
+                           y + (b - area[1]) * h / (area[3] - area[1])))
+        self.canvas.create_oval(*coords, outline=color, width=2)
+        if label is not None:
+            self.canvas.create_text(coords[0] + 9, coords[1] + 8, text=label,
+                                    fill=color, font=("TkDefaultFont", 9, "bold"))
 
     def _outline(self, box, color):
         x, y, w, h, area = self.viewport
@@ -406,8 +456,10 @@ class Desk:
             self.status.set("Choose the Reference view before drawing an alignment anchor.")
             return
         self.drag = event.x, event.y, start
-        self.drag_item = self.canvas.create_rectangle(event.x, event.y, event.x, event.y,
-                                                      outline=ACCENT, width=2)
+        shape = self.canvas.create_oval if self.mode.get() == "Region" else self.canvas.create_rectangle
+        self.drag_item = shape(event.x, event.y, event.x, event.y,
+                               outline=REGION_INK if shape == self.canvas.create_oval else ACCENT,
+                               width=2)
 
     def _move(self, event):
         if self.drag is not None:
@@ -439,6 +491,18 @@ class Desk:
             project = replace(self.project, strokes=(*self.project.strokes, Stroke(box, identity)))
             if self._change(project, strokes_only=True):
                 self.status.set("Updated the output pixels.")
+        elif mode == "Region":
+            if intersect(box, self.result.area) is None:
+                self.status.set("Draw the focus region within the output area.")
+                return
+            layer_ids = self._region_layer_ids()
+            if not layer_ids:
+                self.status.set("Tick at least one layer before drawing a focus region.")
+                return
+            region = FocusRegion(box, layer_ids)
+            project = replace(self.project, regions=(*self.project.regions, region))
+            if self._change(project, strokes_only=True):
+                self.status.set("Automatic comparison inside the oval now uses the ticked layers.")
 
     def _inspect(self, x, y):
         hit = self.result.probe(x, y)

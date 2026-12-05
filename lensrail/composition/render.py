@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from lensrail.focus import automatic_map, compose
+from lensrail.focus import automatic_map, compose, restricted_automatic_map
 from lensrail.project import Box, Project
 from lensrail.registration import Placement, intersect, register
 from lensrail.retouch import apply_strokes
@@ -52,9 +52,16 @@ def render_project(project: Project, placements: tuple[Placement, ...] | None = 
     if area is None:
         raise ValueError("The requested crop misses the shared coverage.")
     aligned = tuple(placement.sample(area) for placement in placements)
-    automatic = automatic_map(aligned)
+    automatic = _automatic(project, area, aligned)
     owners, composite = _finish(project, area, aligned, automatic)
     return Render(placements, coverage, area, aligned, automatic, owners, composite)
+
+
+def _automatic(project, area, aligned):
+    if not project.regions:
+        return automatic_map(aligned)
+    layer_ids = tuple(layer.id for layer in project.layers)
+    return restricted_automatic_map(aligned, area, project.regions, layer_ids)
 
 
 def _finish(project, area, aligned, automatic):
@@ -64,9 +71,11 @@ def _finish(project, area, aligned, automatic):
 
 
 def render_strokes(project: Project, previous: Render) -> Render:
-    """Reuse base scores when only the ordered override list has changed."""
-    owners, composite = _finish(project, previous.area, previous.aligned, previous.automatic)
-    return replace(previous, owners=owners, composite=composite)
+    """Reuse aligned pixels and detail scores while the edit list or the focus
+    regions change."""
+    automatic = _automatic(project, previous.area, previous.aligned)
+    owners, composite = _finish(project, previous.area, previous.aligned, automatic)
+    return replace(previous, automatic=automatic, owners=owners, composite=composite)
 
 
 def export_png(project: Project, result: Render, path, *, focus_map=False) -> None:

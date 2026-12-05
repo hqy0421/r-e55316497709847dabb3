@@ -31,11 +31,21 @@ class Stroke:
 
 
 @dataclass(frozen=True)
+class FocusRegion:
+    """Elliptical zone (described by its enclosing rectangle) where automatic
+    comparison only uses the layers whose ids appear in layer_ids. Regions act
+    in storage order; where ellipses overlap, the later region wins."""
+    box: Box
+    layer_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Project:
     layers: tuple[Layer, ...]
     anchor: Box | None = None
     crop: Box | None = None
     strokes: tuple[Stroke, ...] = ()
+    regions: tuple[FocusRegion, ...] = ()
 
 
 def box_value(data) -> Box:
@@ -104,7 +114,16 @@ def load_project(path) -> Project:
         if identity is not None and identity not in ids:
             raise ValueError(f"Override uses a missing layer: {identity}")
         strokes.append(Stroke(box_value(row["box"]), identity))
-    return Project(layers, anchor, crop, tuple(strokes))
+    regions = []
+    for row in data.get("regions", ()):
+        allowed = row["layer_ids"]
+        if (not isinstance(allowed, list) or not allowed
+                or any(not isinstance(identity, str) or identity not in ids
+                       for identity in allowed)
+                or len(set(allowed)) != len(allowed)):
+            raise ValueError("Each focus region needs at least one existing layer.")
+        regions.append(FocusRegion(box_value(row["box"]), tuple(allowed)))
+    return Project(layers, anchor, crop, tuple(strokes), tuple(regions))
 
 
 def save_project(project: Project, path) -> None:
@@ -121,6 +140,7 @@ def save_project(project: Project, path) -> None:
         "anchor": project.anchor,
         "crop": project.crop,
         "strokes": [asdict(stroke) for stroke in project.strokes],
+        "regions": [asdict(region) for region in project.regions],
     }
     temporary = None
     try:
